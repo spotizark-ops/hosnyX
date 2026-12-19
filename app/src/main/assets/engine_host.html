@@ -1,0 +1,9 @@
+<!doctype html><meta charset="utf-8"><script src="engine.js"></script>
+<script>
+async function analyze(fen, ms, n) {
+  try {
+    const r = await E.think(fen, ms, n, 18, null, null, {});
+    Android.onResult(JSON.stringify({ fen: fen, moves: r || [] }));
+  } catch (e) { Android.onError(String(e)); }
+}
+</script>
