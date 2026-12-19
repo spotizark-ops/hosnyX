@@ -124,6 +124,7 @@ public class BoardReader {
     private static final class Align {
         float ox, oy, cw;
         double score = -1e18;
+        int occ;
     }
 
     /** Learn templates from squares of the given grid (the start position). Returns false if unusable. */
@@ -195,6 +196,7 @@ public class BoardReader {
     private static final class Cls {
         char[][] board = new char[8][8]; // [rank][file]
         double score;
+        int occ;
     }
 
     private Cls classify(Feat[] f, boolean whiteBottom) {
@@ -235,6 +237,7 @@ public class BoardReader {
                     if (!ghost) {
                         out = col == 0 ? Character.toUpperCase(ch) : ch;
                         res.score += bs - tau;
+                        res.occ++;
                     }
                 }
                 res.board[rank][file] = out;
@@ -306,29 +309,57 @@ public class BoardReader {
     // geometry of the grid learnt at calibration (relative to the picture it came from)
     private float calOx, calOy, calCw, calS;
     private float lastOx, lastOy, lastCw;
+    private int lastS;
+    private char[][] lastBoard = new char[8][8];
+
+    /** Copy of the board found by the last read(), indexed [rank][file] (0 = empty). */
+    public char[][] lastBoard() {
+        char[][] c = new char[8][8];
+        for (int i = 0; i < 8; i++) c[i] = lastBoard[i].clone();
+        return c;
+    }
 
     /** Grid (x, y of the top-left corner, square size) found by the last read(), in pixels of the picture given to it. */
     public float[] lastGrid() {
         return new float[]{lastOx, lastOy, lastCw};
     }
 
-    /** Finds the grid position/size that best explains the picture (the selection is never perfectly on the board edge). */
+    private static boolean good(Align a) {
+        return a.occ >= 2 && a.score / a.occ >= 0.03;
+    }
+
+    private void localSearch(Align best, float[] st, float cw0, float sStep, float oStep, boolean wb) {
+        for (float sc = -sStep; sc <= sStep + 1e-4f; sc += sStep)
+            for (float dx = -oStep; dx <= oStep + 1e-4f; dx += oStep)
+                for (float dy = -oStep; dy <= oStep + 1e-4f; dy += oStep)
+                    tryAlign(best, st[0] + dx * cw0 - sc * S / 2f, st[1] + dy * cw0 - sc * S / 2f, st[2] * (1 + sc), wb);
+    }
+
+    /**
+     * Finds the grid position/size that best explains the picture. First a quick look around where the grid was
+     * last time (about 27 tries); only when that does not fit well does it search wider.
+     */
     private Align align(boolean whiteBottom) {
         Align best = new Align();
         float cw0 = S / 8f;
-        java.util.ArrayList<float[]> starts = new java.util.ArrayList<>();
-        Align f = fitGridFull();
-        starts.add(new float[]{f.ox, f.oy, f.cw});
-        starts.add(new float[]{0, 0, cw0});
+        java.util.ArrayList<float[]> known = new java.util.ArrayList<>();
+        if (lastS == S && lastCw > 0) known.add(new float[]{lastOx, lastOy, lastCw});
         if (calS > 0) {
             float r = S / calS;
-            starts.add(new float[]{calOx * r, calOy * r, calCw * r});
+            known.add(new float[]{calOx * r, calOy * r, calCw * r});
         }
-        for (float[] st : starts) {
-            for (float sc = -0.04f; sc <= 0.041f; sc += 0.02f)
-                for (float dx = -0.08f; dx <= 0.081f; dx += 0.04f)
-                    for (float dy = -0.08f; dy <= 0.081f; dy += 0.04f)
-                        tryAlign(best, st[0] + dx * cw0 - sc * S / 2f, st[1] + dy * cw0 - sc * S / 2f, st[2] * (1 + sc), whiteBottom);
+        for (float[] st : known) localSearch(best, st, cw0, 0.01f, 0.02f, whiteBottom);
+        if (!good(best)) {
+            java.util.ArrayList<float[]> starts = new java.util.ArrayList<>(known);
+            Align f = fitGridFull();
+            starts.add(new float[]{f.ox, f.oy, f.cw});
+            starts.add(new float[]{0, 0, cw0});
+            for (float[] st : starts) {
+                for (float sc = -0.04f; sc <= 0.041f; sc += 0.02f)
+                    for (float dx = -0.08f; dx <= 0.081f; dx += 0.04f)
+                        for (float dy = -0.08f; dy <= 0.081f; dy += 0.04f)
+                            tryAlign(best, st[0] + dx * cw0 - sc * S / 2f, st[1] + dy * cw0 - sc * S / 2f, st[2] * (1 + sc), whiteBottom);
+            }
         }
         // fine, around the winner
         float bx = best.ox, by = best.oy, bc = best.cw;
@@ -343,6 +374,7 @@ public class BoardReader {
         Cls r = classify(featsAt(ox, oy, cw), wb);
         if (r.score > best.score) {
             best.score = r.score;
+            best.occ = r.occ;
             best.ox = ox;
             best.oy = oy;
             best.cw = cw;
@@ -456,7 +488,10 @@ public class BoardReader {
         lastOx = a.ox;
         lastOy = a.oy;
         lastCw = a.cw;
-        return placement(classify(featsAt(a.ox, a.oy, a.cw), whiteBottom, true, a.ox, a.oy, a.cw).board);
+        lastS = s;
+        Cls c = classify(featsAt(a.ox, a.oy, a.cw), whiteBottom, true, a.ox, a.oy, a.cw);
+        lastBoard = c.board;
+        return placement(c.board);
     }
 
     /** Basic sanity: one king each, no pawns on the first/last rank, not too many pieces. */
