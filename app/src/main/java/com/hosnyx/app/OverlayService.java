@@ -54,6 +54,8 @@ import org.json.JSONObject;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Floating knight bubble that sits on top of other apps. The person selects the board they see on the screen;
@@ -69,8 +71,9 @@ public class OverlayService extends Service {
 
     private WindowManager wm;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private HandlerThread bgThread;
-    private Handler bg;
+    private HandlerThread bgThread, imgThread;
+    private Handler bg, imgH;
+    private volatile CountDownLatch frameLatch;
     private SharedPreferences prefs;
     private final BoardReader reader = new BoardReader();
     private float d;
@@ -131,6 +134,9 @@ public class OverlayService extends Service {
         bgThread = new HandlerThread("hx-capture");
         bgThread.start();
         bg = new Handler(bgThread.getLooper());
+        imgThread = new HandlerThread("hx-img");
+        imgThread.start();
+        imgH = new Handler(imgThread.getLooper());
     }
 
     @SuppressWarnings("deprecation")
@@ -216,7 +222,9 @@ public class OverlayService extends Service {
                 if (held != null) held.close();
                 held = im;
             }
-        }, bg);
+            CountDownLatch l = frameLatch;
+            if (l != null) l.countDown();
+        }, imgH);
         return r;
     }
 
@@ -224,7 +232,38 @@ public class OverlayService extends Service {
         readMetrics();
         imageReader = newReader();
         vdisplay = projection.createVirtualDisplay("hx", sw, sh, dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, imageReader.getSurface(), null, bg);
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, imageReader.getSurface(), null, imgH);
+        captureOff(); // stays paused: it only runs for the instant a picture is needed
+    }
+
+    /** Resumes the capture and waits for one fresh picture of the screen. False if none came in time. */
+    private boolean captureOn(int waitMs) {
+        CountDownLatch l = new CountDownLatch(1);
+        frameLatch = l;
+        synchronized (lock) {
+            if (held != null) held.close();
+            held = null;
+        }
+        try {
+            vdisplay.setSurface(imageReader.getSurface());
+        } catch (Exception e) {
+            return false;
+        }
+        boolean ok = false;
+        try {
+            ok = l.await(waitMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+        }
+        frameLatch = null;
+        return ok;
+    }
+
+    /** Pauses the capture again so the phone is not working for nothing. */
+    private void captureOff() {
+        try {
+            vdisplay.setSurface(null);
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -237,7 +276,6 @@ public class OverlayService extends Service {
         ImageReader old = imageReader;
         imageReader = newReader();
         vdisplay.resize(sw, sh, dpi);
-        vdisplay.setSurface(imageReader.getSurface());
         synchronized (lock) {
             if (held != null) held.close();
             held = null;
@@ -315,14 +353,19 @@ public class OverlayService extends Service {
         }
     }
 
-    private static boolean sigDiffers(int[] a, int[] b, boolean[] mask) {
+    /** Number of squares whose look changed. Samples hidden under our own arrows are left out of the comparison. */
+    private static int sigChanged(int[] a, int[] b, boolean[] mask) {
+        int changed = 0;
         for (int sq = 0; sq < 64; sq++) {
-            if (mask != null && mask[sq]) continue;
-            int t = 0;
-            for (int k = 0; k < 25; k++) t += Math.abs(a[sq * 25 + k] - b[sq * 25 + k]);
-            if (t / 25 > 9) return true;
+            int t = 0, n = 0;
+            for (int k = 0; k < 25; k++) {
+                if (mask != null && mask[sq * 25 + k]) continue;
+                t += Math.abs(a[sq * 25 + k] - b[sq * 25 + k]);
+                n++;
+            }
+            if (n >= 8 && t / n > 9) changed++;
         }
-        return false;
+        return changed;
     }
 
     private static boolean looksBlack(int[] px, int s) {
@@ -335,36 +378,41 @@ public class OverlayService extends Service {
         return max < 12;
     }
 
-    /** Squares covered by our own arrows or bubble: their pixels are not the other app's, so they are not compared. */
-    private boolean[] coverMask() {
-        boolean[] m = new boolean[64];
-        float ox = lastGrid[0], oy = lastGrid[1], cw = lastGrid[2];
-        if (cw <= 0) return m;
-        for (float[] sg : arrowSegs) {
-            float x1 = sg[0] - rl, y1 = sg[1] - rt, x2 = sg[2] - rl, y2 = sg[3] - rt;
-            float dx = x2 - x1, dy = y2 - y1, len = (float) Math.hypot(dx, dy);
-            if (len < 1) continue;
-            float px = -dy / len, py = dx / len;
-            int steps = Math.max(2, (int) (len / (cw * 0.2f)));
-            for (int i = 0; i <= steps; i++) {
-                float x = x1 + dx * i / steps, y = y1 + dy * i / steps;
-                for (int o = -1; o <= 1; o++) mark(m, x + px * o * cw * 0.32f, y + py * o * cw * 0.32f, ox, oy, cw);
-            }
-        }
-        if (bubble != null && bubbleLp != null) {
-            for (int r = 0; r < 8; r++)
-                for (int c = 0; c < 8; c++) {
-                    float l = rl + ox + c * cw, t = rt + oy + r * cw;
-                    if (l < bubbleLp.x + bubbleLp.width && l + cw > bubbleLp.x && t < bubbleLp.y + bubbleLp.height && t + cw > bubbleLp.y)
-                        m[r * 8 + c] = true;
-                }
-        }
-        return m;
+    private static float distToSegment(float px, float py, float x1, float y1, float x2, float y2) {
+        float dx = x2 - x1, dy = y2 - y1, l2 = dx * dx + dy * dy;
+        float t = l2 < 1e-3f ? 0 : Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / l2));
+        return (float) Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
     }
 
-    private static void mark(boolean[] m, float x, float y, float ox, float oy, float cw) {
-        int c = (int) Math.floor((x - ox) / cw), r = (int) Math.floor((y - oy) / cw);
-        if (c >= 0 && c < 8 && r >= 0 && r < 8) m[r * 8 + c] = true;
+    /**
+     * Which of the sample points (25 per square) lie under our own drawings: the arrow shafts, the whole target
+     * squares, the label, the bubble. They are not compared, so our arrows never look like a move on the board.
+     * The square a piece starts from stays almost free, so the person moving that piece is noticed.
+     */
+    private boolean[] sampleMask() {
+        boolean[] m = new boolean[64 * 25];
+        float ox = lastGrid[0], oy = lastGrid[1], cw = lastGrid[2];
+        if (cw <= 0) return m;
+        for (int r = 0; r < 8; r++)
+            for (int c = 0; c < 8; c++)
+                for (int l = 0; l < 5; l++)
+                    for (int k = 0; k < 5; k++) {
+                        float x = rl + ox + (c + 0.2f + 0.15f * k) * cw, y = rt + oy + (r + 0.2f + 0.15f * l) * cw;
+                        boolean hide = false;
+                        for (float[] sg : arrowSegs) {
+                            if (Math.abs(x - sg[2]) < cw * 0.5f && Math.abs(y - sg[3]) < cw * 0.5f) hide = true;
+                            else if (distToSegment(x, y, sg[0], sg[1], sg[2], sg[3]) < cw * 0.2f) hide = true;
+                            else if (sg[6] > sg[4] && x > sg[4] && x < sg[6] && y > sg[5] && y < sg[7]) hide = true;
+                            if (hide) break;
+                        }
+                        if (!hide && bubble != null && bubbleLp != null) {
+                            int pad = dp(6);
+                            hide = x > bubbleLp.x - pad && x < bubbleLp.x + bubbleLp.width + pad
+                                    && y > bubbleLp.y - pad && y < bubbleLp.y + bubbleLp.height + pad;
+                        }
+                        m[(r * 8 + c) * 25 + l * 5 + k] = hide;
+                    }
+        return m;
     }
 
     // ------------------------------------------------------------------ engine
@@ -449,7 +497,11 @@ public class OverlayService extends Service {
                 if (i == 0) a.label = ev;
                 a.ghost = makeGhost(from, cols[i]);
                 list.add(a);
-                arrowSegs.add(new float[]{a.x1, a.y1, a.x2, a.y2});
+                float ly = a.y2 - cw * 0.62f;
+                if (ly - cw * 0.22f < 0) ly = a.y2 + cw * 0.62f;
+                arrowSegs.add(i == 0
+                        ? new float[]{a.x1, a.y1, a.x2, a.y2, a.x2 - cw * 0.7f, ly - cw * 0.3f, a.x2 + cw * 0.7f, ly + cw * 0.3f}
+                        : new float[]{a.x1, a.y1, a.x2, a.y2, 0, 0, 0, 0});
                 String mt = "\u200E" + from + "→" + to + (promo.isEmpty() ? "" : "=" + promo.toUpperCase()) + "\u200E";
                 sb.append(i == 0 ? "الأفضل: " : "  |  ثم: ").append(mt).append(" (").append(ev).append(")");
                 if (i == 0) bannerText = glyphAt(from) + "  العب  " + mt + "   " + ev;
@@ -581,7 +633,9 @@ public class OverlayService extends Service {
         clearArrows();
         bubble.setVisibility(View.INVISIBLE);
         main.postDelayed(() -> bg.post(() -> {
+            captureOn(700);
             int[] raw = grabRegion();
+            captureOff();
             main.post(() -> bubble.setVisibility(View.VISIBLE));
             if (raw == null) {
                 endCycle("ما قدرت ألتقط الشاشة. جرّب مرة ثانية");
@@ -605,9 +659,9 @@ public class OverlayService extends Service {
 
     /**
      * One full round. forced = analyse for that side (manual buttons); null = work out whose turn it is from
-     * how the board changed (auto). keepalive = only a re-check, keep showing the old arrows if nothing changed.
+     * how the board changed (auto).
      */
-    private void beginCycle(final boolean keepalive, final Boolean forced) {
+    private void beginCycle(final Boolean forced) {
         if (inFlight) return;
         inFlight = true;
         final int id = ++cycleId;
@@ -616,14 +670,32 @@ public class OverlayService extends Service {
         hideBanner();
         arrows.setVisibility(View.INVISIBLE);
         bubble.setVisibility(View.INVISIBLE);
-        main.postDelayed(() -> bg.post(() -> doRead(id, keepalive, forced)), keepalive ? 170 : 200);
+        main.postDelayed(() -> bg.post(() -> doRead(id, forced)), 160);
     }
 
-    private void doRead(int id, boolean keepalive, Boolean forced) {
+    private static int countDiff(char[][] a, char[][] b) {
+        int n = 0;
+        for (int r = 0; r < 8; r++)
+            for (int f = 0; f < 8; f++) if (a[r][f] != b[r][f]) n++;
+        return n;
+    }
+
+    private void restoreOld() {
+        main.post(() -> {
+            if (arrowsShown) arrows.setVisibility(View.VISIBLE);
+            if (!lastBannerText.isEmpty()) showBanner(lastBannerText);
+            inFlight = false;
+        });
+    }
+
+    private void doRead(int id, Boolean forced) {
+        captureOn(700);
         int[] raw = grabRegion();
+        captureOff();
         main.post(() -> bubble.setVisibility(View.VISIBLE));
         if (raw == null) {
-            endCycle("ما قدرت ألتقط الشاشة. جرّب مرة ثانية");
+            if (forced == null && prevBoard != null) restoreOld();
+            else endCycle("ما قدرت ألتقط الشاشة. جرّب مرة ثانية");
             return;
         }
         int s = raw[raw.length - 1];
@@ -635,26 +707,25 @@ public class OverlayService extends Service {
         String pl = reader.read(px, s, whiteBottom);
         final float[] g = reader.lastGrid();
         final char[][] nb = reader.lastBoard();
-        lastGrid = g;
-        lastPx = px;
-        lastS = s;
+        lastGrid = g; // the fingerprints below and the later polls must use the same grid
         refSig = computeSig((x, y) -> px[y * s + x], s, g);
         pendingSig = null;
         String bad = BoardReader.validate(pl);
         if (bad != null) {
-            endCycle("ما قدرت أقرأ الرقعة: " + bad + "\nتأكد من التحديد ومن اتجاه الرقعة");
+            if (forced == null && prevBoard != null) {
+                restoreOld(); // a bad read in the middle of a game: keep what was shown
+            } else {
+                endCycle("ما قدرت أقرأ الرقعة: " + bad + "\nتأكد من التحديد ومن اتجاه الرقعة");
+            }
             return;
         }
-        boolean samePos = pl.equals(prevPlacement);
-        if (samePos && forced == null) {
-            // nothing really changed (a highlight, a touch): bring back what was on screen
-            main.post(() -> {
-                if (arrowsShown) arrows.setVisibility(View.VISIBLE);
-                if (!lastBannerText.isEmpty()) showBanner(lastBannerText);
-                inFlight = false;
-            });
+        if (forced == null && prevBoard != null && countDiff(prevBoard, nb) < 2) {
+            // nothing changed, or only one square looks different: that is a misread or a highlight, not a move
+            restoreOld();
             return;
         }
+        lastPx = px;
+        lastS = s;
         boolean whiteToMove;
         if (forced != null) whiteToMove = forced;
         else if (prevBoard == null) whiteToMove = whiteBottom;
@@ -662,9 +733,7 @@ public class OverlayService extends Service {
             Boolean mw = moverIsWhite(prevBoard, nb);
             whiteToMove = mw == null ? whiteBottom : !mw;
         }
-        main.post(() -> {
-            clearArrows();
-        });
+        main.post(this::clearArrows); // a real move was played: the old arrows go now
         prevBoard = nb;
         prevPlacement = pl;
         if (forced == null && whiteToMove != whiteBottom) {
@@ -704,6 +773,7 @@ public class OverlayService extends Service {
     private void endCycle(final String msg) {
         main.post(() -> {
             inFlight = false;
+            if (arrowsShown) arrows.setVisibility(View.VISIBLE);
             setStatus(msg);
             showBanner(msg.length() > 60 ? msg.substring(0, 58) + "…" : msg.replace('\n', ' '));
             showMenu();
@@ -720,30 +790,33 @@ public class OverlayService extends Service {
                 pollOnce();
             } catch (Exception ignored) {
             }
-            bg.postDelayed(this, 450);
+            bg.postDelayed(this, 800);
         }
     };
 
     private void pollOnce() {
         if (inFlight || menuShown || !hasRegion || !reader.calibrated) return;
         long now = SystemClock.uptimeMillis();
+        if (now - lastFullAt < 1200) return; // do not go round again straight away
         if (refSig == null) {
-            if (now - lastFullAt > 3000) main.post(() -> beginCycle(false, null));
+            if (now - lastFullAt > 3000) main.post(() -> beginCycle(null));
             return;
         }
-        int[] sig = grabSig();
-        if (sig == null) return;
-        if (sigDiffers(sig, refSig, coverMask())) {
-            if (pendingSig != null && !sigDiffers(sig, pendingSig, null)) {
+        // one picture only: the capture runs for this instant and is paused again
+        int[] sig = null;
+        if (captureOn(250)) sig = grabSig();
+        captureOff();
+        if (sig == null) return; // the screen did not change at all
+        if (sigChanged(sig, refSig, sampleMask()) > 0) {
+            if (pendingSig != null && sigChanged(sig, pendingSig, null) == 0) {
                 pendingSig = null;
-                main.post(() -> beginCycle(false, null)); // the board changed and has settled
+                main.post(() -> beginCycle(null)); // the board changed and has settled
             } else {
                 pendingSig = sig;
             }
-            return;
+        } else {
+            pendingSig = null;
         }
-        pendingSig = null;
-        if (arrowsShown && now - lastFullAt > 7000) main.post(() -> beginCycle(true, null));
     }
 
     private void startAuto() {
@@ -757,8 +830,8 @@ public class OverlayService extends Service {
         bubble.setBackgroundResource(R.drawable.bubble_bg_auto);
         updateAutoText();
         hideMenu();
-        beginCycle(false, null);
-        bg.postDelayed(pollRun, 700);
+        beginCycle(null);
+        bg.postDelayed(pollRun, 1500);
     }
 
     private void stopAuto() {
@@ -890,10 +963,10 @@ public class OverlayService extends Service {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.addView(button("حلّل للأبيض", false, v -> {
-            if (ready()) beginCycle(false, true);
+            if (ready()) beginCycle(true);
         }), lpRow(1));
         row.addView(button("حلّل للأسود", false, v -> {
-            if (ready()) beginCycle(false, false);
+            if (ready()) beginCycle(false);
         }), lpRow(1));
         col.addView(row, lpRow(0));
 
@@ -1047,5 +1120,6 @@ public class OverlayService extends Service {
             held = null;
         }
         if (bgThread != null) bgThread.quitSafely();
+        if (imgThread != null) imgThread.quitSafely();
     }
 }
