@@ -1,6 +1,8 @@
 package com.hosnyx.app;
 
 import java.util.ArrayDeque;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** A chess position kept in memory (no screen reading). Moves are entered by hand; basic piece geometry is checked. */
 final class VirtualBoard {
@@ -171,7 +173,101 @@ final class VirtualBoard {
             epFile = -1;
             epRank = -1;
         }
+        if (inCheck(white)) {
+            setFen(hist.pop());
+            return "الملك سيكون تحت الكش";
+        }
         white = !white;
         return null;
+    }
+
+    private boolean attacked(int r, int f, boolean byWhite) {
+        char P = byWhite ? 'P' : 'p', N = byWhite ? 'N' : 'n', B = byWhite ? 'B' : 'b', R = byWhite ? 'R' : 'r', Q = byWhite ? 'Q' : 'q', K = byWhite ? 'K' : 'k';
+        int pr = byWhite ? r - 1 : r + 1;
+        if (pr >= 0 && pr < 8) {
+            if (f > 0 && b[pr][f - 1] == P) return true;
+            if (f < 7 && b[pr][f + 1] == P) return true;
+        }
+        int[][] kn = {{1, 2}, {2, 1}, {-1, 2}, {-2, 1}, {1, -2}, {2, -1}, {-1, -2}, {-2, -1}};
+        for (int[] k : kn) {
+            int rr = r + k[0], ff = f + k[1];
+            if (rr >= 0 && rr < 8 && ff >= 0 && ff < 8 && b[rr][ff] == N) return true;
+        }
+        for (int dr = -1; dr <= 1; dr++)
+            for (int df = -1; df <= 1; df++) {
+                if (dr == 0 && df == 0) continue;
+                int rr = r + dr, ff = f + df;
+                if (rr >= 0 && rr < 8 && ff >= 0 && ff < 8 && b[rr][ff] == K) return true;
+                boolean diag = dr != 0 && df != 0;
+                while (rr >= 0 && rr < 8 && ff >= 0 && ff < 8) {
+                    char c = b[rr][ff];
+                    if (c != ' ') {
+                        if (c == Q || (diag ? c == B : c == R)) return true;
+                        break;
+                    }
+                    rr += dr;
+                    ff += df;
+                }
+            }
+        return false;
+    }
+
+    private boolean inCheck(boolean whiteKing) {
+        char k = whiteKing ? 'K' : 'k';
+        for (int r = 0; r < 8; r++)
+            for (int f = 0; f < 8; f++)
+                if (b[r][f] == k) return attacked(r, f, !whiteKing);
+        return false;
+    }
+
+    /** Loads a position and forgets the undo history. */
+    void loadFen(String fen) {
+        hist.clear();
+        setFen(fen);
+    }
+
+    private boolean trial(String from, String to, Character promo) {
+        String snap = fen();
+        String e = move(from, to, promo);
+        if (e != null) return false;
+        setFen(snap);
+        hist.pop();
+        return true;
+    }
+
+    private static final Pattern SANP = Pattern.compile("^([a-h])?([1-8])?[x-]?([a-h][1-8])(?:=?([QRBN]))?$");
+
+    /** Finds the move a written token (SAN like Nf3, exd5, O-O, e8=Q or e2e4) means in this position: {from, to, promo} or null. */
+    String[] sanMove(String tok) {
+        String t = tok.replaceAll("[+#!?]", "").replace('0', 'O');
+        if (t.startsWith("O-O")) {
+            boolean q = t.startsWith("O-O-O");
+            int r = white ? 1 : 8;
+            String from = "e" + r, to = (q ? "c" : "g") + r;
+            return trial(from, to, null) ? new String[]{from, to, ""} : null;
+        }
+        char piece = 'P';
+        if (!t.isEmpty() && "KQRBN".indexOf(t.charAt(0)) >= 0) {
+            piece = t.charAt(0);
+            t = t.substring(1);
+        }
+        Matcher m = SANP.matcher(t);
+        if (!m.matches()) return null;
+        int df = m.group(1) == null ? -1 : m.group(1).charAt(0) - 'a';
+        int dr = m.group(2) == null ? -1 : m.group(2).charAt(0) - '1';
+        String to = m.group(3);
+        Character promo = m.group(4) == null ? null : m.group(4).charAt(0);
+        char want = white ? piece : Character.toLowerCase(piece);
+        String found = null;
+        for (int r = 0; r < 8; r++)
+            for (int f = 0; f < 8; f++) {
+                if (b[r][f] != want || (df >= 0 && f != df) || (dr >= 0 && r != dr)) continue;
+                String from = "" + (char) ('a' + f) + (char) ('1' + r);
+                if (trial(from, to, promo)) {
+                    if (found != null) return null; // ambiguous
+                    found = from;
+                }
+            }
+        return found == null ? null : new String[]{found, to, promo == null ? "" : ("" + promo).toLowerCase()};
     }
 }

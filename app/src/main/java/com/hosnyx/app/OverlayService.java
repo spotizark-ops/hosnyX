@@ -54,6 +54,8 @@ import org.json.JSONObject;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -88,6 +90,9 @@ public class OverlayService extends Service {
     private final VirtualBoard vb = new VirtualBoard();
     private boolean vmode;
     private TapView tapView;
+    private volatile boolean follow;
+    private String lastFollowFen;
+    private TextView btnStart, btnWho;
     private String bestFrom, bestTo, bestPromo;
     private Bitmap shotBmp;
     private final Object lock = new Object();
@@ -158,7 +163,7 @@ public class OverlayService extends Service {
             readMetrics();
             reader.load(prefs.getString("tmpl", ""));
             whiteBottom = prefs.getBoolean("wb", true);
-            level = Math.max(0, Math.min(prefs.getInt("lvl", 0), LEVEL_MS.length - 1));
+            level = Math.max(0, Math.min(prefs.getInt("lvl", 1), LEVEL_MS.length - 1));
             loadRegion();
             setupEngine();
             arrows = new ArrowView(this);
@@ -187,7 +192,7 @@ public class OverlayService extends Service {
             }, main);
             reader.load(prefs.getString("tmpl", ""));
             whiteBottom = prefs.getBoolean("wb", true);
-            level = Math.max(0, Math.min(prefs.getInt("lvl", 0), LEVEL_MS.length - 1));
+            level = Math.max(0, Math.min(prefs.getInt("lvl", 1), LEVEL_MS.length - 1));
             setupCapture();
             loadRegion();
             setupEngine();
@@ -671,6 +676,7 @@ public class OverlayService extends Service {
 
     private void startSelect() {
         stopAuto();
+        if (follow) stopFollow();
         closeTap();
         hideMenu();
         hideBanner();
@@ -714,6 +720,131 @@ public class OverlayService extends Service {
     }
 
     // ------------------------------------------------------------------ virtual board (no screen reading at all)
+
+    // ------------------------------------------------------------------ follow mode: reads the move list as text, plays along by itself
+
+    private static final String START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    private static final Pattern TOK = Pattern.compile(
+            "(?<![A-Za-z0-9])(O-O-O|O-O|0-0-0|0-0|[KQRBN]?[a-h]?[1-8]?[x-]?[a-h][1-8](?:=?[QRBN])?)[+#]?(?![A-Za-z0-9])");
+
+    private static final class Rp {
+        int count, tokens;
+        String fen = START_FEN, last = "";
+    }
+
+    private static String norm(String t) {
+        return t.replace('\u2654', 'K').replace('\u2655', 'Q').replace('\u2656', 'R').replace('\u2657', 'B').replace('\u2658', 'N')
+                .replace('\u265A', 'K').replace('\u265B', 'Q').replace('\u265C', 'R').replace('\u265D', 'B').replace('\u265E', 'N');
+    }
+
+    /** Finds the longest run of written moves that plays through legally from the starting position. */
+    private static Rp replay(List<String> texts) {
+        ArrayList<String> toks = new ArrayList<>();
+        for (String t : texts) {
+            Matcher m = TOK.matcher(norm(t));
+            while (m.find()) toks.add(m.group(1));
+        }
+        Rp best = new Rp();
+        best.tokens = toks.size();
+        for (int st = 0; st < Math.min(toks.size(), 40); st++) {
+            if (toks.size() - st <= best.count) break;
+            VirtualBoard v = new VirtualBoard();
+            int n = 0;
+            String last = "";
+            for (int i = st; i < toks.size(); i++) {
+                String[] mv = v.sanMove(toks.get(i));
+                if (mv == null) break;
+                Character pr = mv[2].isEmpty() ? null : mv[2].charAt(0);
+                if (v.move(mv[0], mv[1], pr) != null) break;
+                n++;
+                last = toks.get(i);
+            }
+            if (n > best.count) {
+                best.count = n;
+                best.fen = v.fen();
+                best.last = last;
+            }
+        }
+        return best;
+    }
+
+    private final Runnable followRun = new Runnable() {
+        @Override
+        public void run() {
+            if (!follow) return;
+            try {
+                HxAccessibilityService svc = HxAccessibilityService.instance;
+                if (svc == null) {
+                    main.post(() -> setStatus("خدمة إمكانية الوصول متوقفة، فعّلها من الإعدادات"));
+                } else {
+                    HxAccessibilityService.Snap sn = svc.snap();
+                    if (sn != null && !getPackageName().equals(sn.pkg)) {
+                        final Rp r = replay(sn.texts);
+                        main.post(() -> onFollowRead(r));
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (follow) bg.postDelayed(this, 700);
+        }
+    };
+
+    private void onFollowRead(Rp r) {
+        if (!follow) return;
+        if (r.tokens == 0) {
+            if (lastFollowFen == null) {
+                lastFollowFen = START_FEN;
+                vb.loadFen(START_FEN);
+                setStatus("ما لقيت نقلات على الشاشة، أفترض بداية لعبة جديدة");
+                vNext();
+            }
+            return;
+        }
+        if (r.count == 0) {
+            if (lastFollowFen == null) setStatus("لقيت نصوصاً لكن ما فهمت منها قائمة نقلات. جرّب «تشخيص»");
+            return;
+        }
+        if (r.fen.equals(lastFollowFen)) return;
+        lastFollowFen = r.fen;
+        vb.loadFen(r.fen);
+        vNext();
+        setStatus("قرأت " + r.count + " نقلة، آخرها " + "\u200E" + r.last + "\u200E");
+    }
+
+    private void startFollow() {
+        if (HxAccessibilityService.instance == null) {
+            setStatus("فعّل خدمة hosnyX من إمكانية الوصول ثم اضغط «ابدأ»");
+            hideMenu();
+            startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return;
+        }
+        if (!hasRegion) {
+            setStatus("حدّد الرقعة أولاً");
+            return;
+        }
+        follow = true;
+        vmode = true;
+        lastFollowFen = null;
+        bubble.setBackgroundResource(R.drawable.bubble_bg_auto);
+        updateStartText();
+        hideMenu();
+        bg.removeCallbacks(followRun);
+        bg.post(followRun);
+    }
+
+    private void stopFollow() {
+        follow = false;
+        bg.removeCallbacks(followRun);
+        closeTap();
+        clearArrows();
+        hideBanner();
+        if (bubble != null) bubble.setBackgroundResource(R.drawable.bubble_bg);
+        updateStartText();
+    }
+
+    private void updateStartText() {
+        if (btnStart != null) btnStart.setText(follow ? "■  إيقاف" : "▶  ابدأ");
+    }
 
     private FrameLayout reportView;
 
@@ -827,7 +958,9 @@ public class OverlayService extends Service {
         prevBoard = new char[8][8];
         for (int r = 0; r < 8; r++) prevBoard[r] = vb.b[r].clone();
         if (vb.white == whiteBottom) vAnalyze();
-        else {
+        else if (follow) {
+            showBanner("⏳ ينتظر نقلة الخصم…");
+        } else {
             showBanner("⏳ أدخل نقلة الخصم على الشبكة");
             setStatus("أدخل نقلة الخصم: اضغط مربع الانطلاق ثم الوصول");
             openTap();
@@ -1182,7 +1315,7 @@ public class OverlayService extends Service {
         wm.addView(bubble, bubbleLp);
         buildMenu();
         buildBanner();
-        setStatus(reader.calibrated ? (hasRegion ? "جاهز. اضغط «حلّل» أو «تلقائي»" : "اضغط «تحديد الرقعة»") : "ابدأ بـ «تحديد الرقعة» ثم «معايرة»");
+        setStatus(hasRegion ? "اختر لونك ثم اضغط «ابدأ»" : "اضغط «الرقعة» وحدّد مكانها، ثم «ابدأ»");
     }
 
     private TextView button(String t, boolean accent, View.OnClickListener l) {
@@ -1226,81 +1359,31 @@ public class OverlayService extends Service {
         status.setPadding(0, dp(6), 0, dp(4));
         col.addView(status);
 
-        btnAuto = button("", true, v -> {
-            if (auto) {
-                stopAuto();
-                setStatus("تم إيقاف التلقائي");
-            } else startAuto();
+        btnStart = button("", true, v -> {
+            if (follow) {
+                stopFollow();
+                setStatus("تم الإيقاف");
+            } else startFollow();
         });
-        updateAutoText();
-        col.addView(btnAuto, lpRow(0));
+        updateStartText();
+        col.addView(btnStart, lpRow(0));
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.addView(button("حلّل للأبيض", false, v -> {
-            if (ready()) beginCycle(true);
-        }), lpRow(1));
-        row.addView(button("حلّل للأسود", false, v -> {
-            if (ready()) beginCycle(false);
-        }), lpRow(1));
-        col.addView(row, lpRow(0));
-
-        col.addView(button("▣  تحديد الرقعة", false, v -> startSelect()), lpRow(0));
-
-        TextView vt = new TextView(this);
-        vt.setText("رقعة افتراضية (بدون تصوير)");
-        vt.setTextColor(GREEN);
-        vt.setTextSize(13);
-        vt.setTypeface(Typeface.DEFAULT_BOLD);
-        vt.setPadding(0, dp(8), 0, dp(2));
-        col.addView(vt);
-        col.addView(button("♞  ابدأ لعبة جديدة", true, v -> vStart()), lpRow(0));
-        LinearLayout vrow = new LinearLayout(this);
-        vrow.setOrientation(LinearLayout.HORIZONTAL);
-        vrow.addView(button("✎ أدخل نقلة", false, v -> vEnterMove()), lpRow(1));
-        vrow.addView(button("✔ طبّق الأفضل", false, v -> vApplyBest()), lpRow(1));
-        col.addView(vrow, lpRow(0));
-        col.addView(button("↩ تراجع", false, v -> vUndo()), lpRow(0));
-        col.addView(button("🔍  فحص: هل التطبيق يكشف نصوصه؟", false, v -> probeNow()), lpRow(0));
-        TextView ct = new TextView(this);
-        ct.setText("قراءة الشاشة (تصوير)");
-        ct.setTextColor(GREEN);
-        ct.setTextSize(13);
-        ct.setTypeface(Typeface.DEFAULT_BOLD);
-        ct.setPadding(0, dp(8), 0, dp(2));
-        col.addView(ct);
-        col.addView(button("◉  معايرة (الرقعة على وضع البداية)", false, v -> calibrateNow()), lpRow(0));
-
-        btnDir = button("", false, v -> {
+        row.addView(button("▣ الرقعة", false, v -> startSelect()), lpRow(1));
+        btnWho = button("", false, v -> {
             whiteBottom = !whiteBottom;
             saveRegion();
-            prevBoard = null;
-            prevPlacement = "";
-            refSig = null;
+            lastFollowFen = null; // read again and draw for the new side
             updateDirText();
         });
         updateDirText();
-        col.addView(btnDir, lpRow(0));
-
-        btnLevel = button("", false, v -> {
-            level = (level + 1) % LEVEL_MS.length;
-            saveRegion();
-            updateLevelText();
-        });
-        updateLevelText();
-        col.addView(btnLevel, lpRow(0));
-
-        col.addView(button("إخفاء الأسهم", false, v -> {
-            clearArrows();
-            hideBanner();
-        }), lpRow(0));
+        row.addView(btnWho, lpRow(1));
+        col.addView(row, lpRow(0));
 
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.addView(button("فتح التطبيق", false, v -> {
-            hideMenu();
-            startActivity(new Intent(OverlayService.this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        }), lpRow(1));
+        row2.addView(button("تشخيص", false, v -> probeNow()), lpRow(1));
         row2.addView(button("إغلاق", false, v -> stopSelf()), lpRow(1));
         col.addView(row2, lpRow(0));
 
@@ -1310,7 +1393,7 @@ public class OverlayService extends Service {
         menu.setBackgroundResource(R.drawable.panel_bg);
         menu.addView(sv);
 
-        menuLp = overlayLp(dp(272), Math.min(dp(560), sh - dp(60)), 0, 0, true);
+        menuLp = overlayLp(dp(272), Math.min(dp(330), sh - dp(60)), 0, 0, true);
         menuLp.flags |= WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
         menu.setOnTouchListener((v, e) -> {
             if (e.getAction() == MotionEvent.ACTION_OUTSIDE) hideMenu();
@@ -1350,11 +1433,11 @@ public class OverlayService extends Service {
     }
 
     private void updateDirText() {
-        btnDir.setText(whiteBottom ? "أنا ألعب: الأبيض (تحت) ⇅" : "أنا ألعب: الأسود (تحت) ⇅");
+        if (btnWho != null) btnWho.setText(whiteBottom ? "أنا: أبيض ⚪" : "أنا: أسود ⚫");
     }
 
     private void updateLevelText() {
-        btnLevel.setText("قوة التحليل: " + LEVEL_NAME[level]);
+        if (btnLevel != null) btnLevel.setText("قوة التحليل: " + LEVEL_NAME[level]);
     }
 
     private void updateAutoText() {
@@ -1394,6 +1477,7 @@ public class OverlayService extends Service {
     public void onDestroy() {
         super.onDestroy();
         auto = false;
+        follow = false;
         if (bg != null) bg.removeCallbacksAndMessages(null);
         hideMenu();
         for (View v : new View[]{bubble, arrows, selectView, tapView, reportView, engine, bannerAdded ? banner : null}) {

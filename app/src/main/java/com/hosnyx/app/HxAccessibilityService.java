@@ -92,6 +92,22 @@ public class HxAccessibilityService extends AccessibilityService {
 
     private static final Pattern SAN = Pattern.compile("\\b(O-O(?:-O)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?)[+#]?(?![a-z0-9])");
 
+    static final class Snap {
+        String pkg;
+        ArrayList<String> texts = new ArrayList<>();
+    }
+
+    /** Texts of the app in front, in screen order. Null if no window could be read. Call off the main thread. */
+    Snap snap() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return null;
+        Snap sn = new Snap();
+        sn.pkg = String.valueOf(root.getPackageName());
+        walk(root, sn.texts, new int[3], 0);
+        root.recycle();
+        return sn;
+    }
+
     /** Reads the text of the app that is currently in front (not our own windows). Returns a plain report. Call off the main thread. */
     String probe() {
         AccessibilityNodeInfo root = getRootInActiveWindow();
