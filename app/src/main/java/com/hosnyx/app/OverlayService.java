@@ -166,7 +166,7 @@ public class OverlayService extends Service {
             readMetrics();
             reader.load(prefs.getString("tmpl", ""));
             whiteBottom = prefs.getBoolean("wb", true);
-            level = Math.max(0, Math.min(prefs.getInt("lvl", 1), LEVEL_MS.length - 1));
+            level = Math.max(0, Math.min(prefs.getInt("lvl", 0), LEVEL_MS.length - 1));
             loadRegion();
             setupEngine();
             arrows = new ArrowView(this);
@@ -195,7 +195,7 @@ public class OverlayService extends Service {
             }, main);
             reader.load(prefs.getString("tmpl", ""));
             whiteBottom = prefs.getBoolean("wb", true);
-            level = Math.max(0, Math.min(prefs.getInt("lvl", 1), LEVEL_MS.length - 1));
+            level = Math.max(0, Math.min(prefs.getInt("lvl", 0), LEVEL_MS.length - 1));
             setupCapture();
             loadRegion();
             setupEngine();
@@ -1010,7 +1010,6 @@ public class OverlayService extends Service {
         acceptedBoard = null;
         curWhiteToMove = true;
         setStatus("يقرأ الرقعة…");
-        level = 0; // fastest analysis while following
         HxAccessibilityService.listener = () -> scheduleTick(100); // react the moment the other app's screen changes
         bubble.setBackgroundResource(R.drawable.bubble_bg_auto);
         updateStartText();
@@ -1579,6 +1578,21 @@ public class OverlayService extends Service {
         row.addView(btnWho, lpRow(1));
         col.addView(row, lpRow(0));
 
+        LinearLayout row3 = new LinearLayout(this);
+        row3.setOrientation(LinearLayout.HORIZONTAL);
+        row3.addView(button("⚙ فتح التطبيق", false, v -> {
+            hideMenu();
+            startActivity(new Intent(OverlayService.this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        }), lpRow(1));
+        btnLevel = button("", false, v -> {
+            level = (level + 1) % LEVEL_MS.length;
+            saveRegion();
+            updateLevelText();
+        });
+        updateLevelText();
+        row3.addView(btnLevel, lpRow(1));
+        col.addView(row3, lpRow(0));
+
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
         row2.addView(button("تشخيص", false, v -> probeNow()), lpRow(1));
@@ -1591,7 +1605,7 @@ public class OverlayService extends Service {
         menu.setBackgroundResource(R.drawable.panel_bg);
         menu.addView(sv);
 
-        menuLp = overlayLp(dp(272), Math.min(dp(330), sh - dp(60)), 0, 0, true);
+        menuLp = overlayLp(dp(272), Math.min(dp(400), sh - dp(60)), 0, 0, true);
         menuLp.flags |= WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
         menu.setOnTouchListener((v, e) -> {
             if (e.getAction() == MotionEvent.ACTION_OUTSIDE) hideMenu();
@@ -1635,7 +1649,7 @@ public class OverlayService extends Service {
     }
 
     private void updateLevelText() {
-        if (btnLevel != null) btnLevel.setText("قوة التحليل: " + LEVEL_NAME[level]);
+        if (btnLevel != null) btnLevel.setText("القوة: " + LEVEL_NAME[level]);
     }
 
     private void updateAutoText() {
