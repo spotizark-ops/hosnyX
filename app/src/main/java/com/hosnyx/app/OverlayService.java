@@ -715,6 +715,63 @@ public class OverlayService extends Service {
 
     // ------------------------------------------------------------------ virtual board (no screen reading at all)
 
+    private FrameLayout reportView;
+
+    private void probeNow() {
+        final HxAccessibilityService svc = HxAccessibilityService.instance;
+        if (svc == null) {
+            setStatus("فعّل خدمة hosnyX من إمكانية الوصول ثم أعد الضغط");
+            hideMenu();
+            startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return;
+        }
+        hideMenu();
+        Toast.makeText(this, "يفحص التطبيق الظاهر خلف الفقاعة…", Toast.LENGTH_SHORT).show();
+        bg.post(() -> {
+            String r;
+            try {
+                r = svc.probe();
+            } catch (Throwable t) {
+                r = "تعذّر الفحص: " + t;
+            }
+            final String rep = r;
+            main.post(() -> showReport(rep));
+        });
+    }
+
+    private void showReport(String text) {
+        if (reportView != null) {
+            try {
+                wm.removeView(reportView);
+            } catch (Exception ignored) {
+            }
+        }
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(12), dp(10), dp(12), dp(12));
+        col.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(0xFFE8E8E8);
+        tv.setTextSize(12.5f);
+        tv.setTextIsSelectable(true);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(tv);
+        col.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1));
+        col.addView(button("إغلاق", true, v -> {
+            try {
+                wm.removeView(reportView);
+            } catch (Exception ignored) {
+            }
+            reportView = null;
+        }), lpRow(0));
+        reportView = new FrameLayout(this);
+        reportView.setBackgroundResource(R.drawable.panel_bg);
+        reportView.addView(col);
+        WindowManager.LayoutParams lp = overlayLp(Math.min(sw - dp(24), dp(340)), Math.min(sh - dp(120), dp(520)), dp(12), dp(60), true);
+        wm.addView(reportView, lp);
+    }
+
     private void closeTap() {
         if (tapView != null) {
             try {
@@ -1204,6 +1261,7 @@ public class OverlayService extends Service {
         vrow.addView(button("✔ طبّق الأفضل", false, v -> vApplyBest()), lpRow(1));
         col.addView(vrow, lpRow(0));
         col.addView(button("↩ تراجع", false, v -> vUndo()), lpRow(0));
+        col.addView(button("🔍  فحص: هل التطبيق يكشف نصوصه؟", false, v -> probeNow()), lpRow(0));
         TextView ct = new TextView(this);
         ct.setText("قراءة الشاشة (تصوير)");
         ct.setTextColor(GREEN);
@@ -1338,7 +1396,7 @@ public class OverlayService extends Service {
         auto = false;
         if (bg != null) bg.removeCallbacksAndMessages(null);
         hideMenu();
-        for (View v : new View[]{bubble, arrows, selectView, tapView, engine, bannerAdded ? banner : null}) {
+        for (View v : new View[]{bubble, arrows, selectView, tapView, reportView, engine, bannerAdded ? banner : null}) {
             if (v != null) {
                 try {
                     wm.removeView(v);

@@ -5,6 +5,12 @@ import android.graphics.Bitmap;
 import android.hardware.HardwareBuffer;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -82,5 +88,67 @@ public class HxAccessibilityService extends AccessibilityService {
             }
         }
         return null;
+    }
+
+    private static final Pattern SAN = Pattern.compile("\\b(O-O(?:-O)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?)[+#]?(?![a-z0-9])");
+
+    /** Reads the text of the app that is currently in front (not our own windows). Returns a plain report. Call off the main thread. */
+    String probe() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return "ما قدرت أقرأ نافذة التطبيق الحالي (النظام أو التطبيق رفض). جرّب والتطبيق مفتوح أمامك.";
+        String pkg = String.valueOf(root.getPackageName());
+        ArrayList<String> texts = new ArrayList<>();
+        int[] c = new int[3]; // nodes, with text, with description
+        walk(root, texts, c, 0);
+        LinkedHashSet<String> uniq = new LinkedHashSet<>(texts);
+        int san = 0;
+        LinkedHashSet<String> sample = new LinkedHashSet<>();
+        for (String t : uniq) {
+            Matcher m = SAN.matcher(t);
+            while (m.find()) {
+                if (m.group(1).length() >= 2) {
+                    san++;
+                    if (sample.size() < 12) sample.add(m.group(1));
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("التطبيق: ").append(pkg).append('\n');
+        sb.append("عناصر: ").append(c[0]).append("  | فيها نص: ").append(c[1]).append("  | فيها وصف: ").append(c[2]).append('\n');
+        sb.append("كلمات تشبه نقلات شطرنج: ").append(san);
+        if (!sample.isEmpty()) sb.append("  → ").append(String.join(" ", sample));
+        sb.append("\n\n");
+        if (c[1] + c[2] == 0) sb.append("الواجهة ما تكشف أي نص للنظام (غالباً لوحة رسم واحدة أو أخفت نفسها).");
+        else {
+            sb.append("نصوص ظاهرة:\n");
+            int n = 0;
+            for (String t : uniq) {
+                if (n++ >= 60) break;
+                sb.append("• ").append(t.length() > 70 ? t.substring(0, 70) + "…" : t).append('\n');
+            }
+        }
+        root.recycle();
+        return sb.toString();
+    }
+
+    private void walk(AccessibilityNodeInfo n, ArrayList<String> out, int[] c, int depth) {
+        if (n == null || depth > 40 || c[0] > 1500) return;
+        c[0]++;
+        CharSequence t = n.getText(), d = n.getContentDescription();
+        if (t != null && t.toString().trim().length() > 0) {
+            c[1]++;
+            out.add(t.toString().trim());
+        }
+        if (d != null && d.toString().trim().length() > 0) {
+            c[2]++;
+            out.add(d.toString().trim());
+        }
+        for (int i = 0; i < n.getChildCount(); i++) {
+            AccessibilityNodeInfo ch = n.getChild(i);
+            if (ch != null) {
+                walk(ch, out, c, depth + 1);
+                ch.recycle();
+            }
+        }
     }
 }
