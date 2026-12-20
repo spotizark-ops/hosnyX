@@ -85,6 +85,10 @@ public class OverlayService extends Service {
     private int sw, sh, dpi;
     private Image held;
     private boolean accMode;
+    private final VirtualBoard vb = new VirtualBoard();
+    private boolean vmode;
+    private TapView tapView;
+    private String bestFrom, bestTo, bestPromo;
     private Bitmap shotBmp;
     private final Object lock = new Object();
 
@@ -299,6 +303,7 @@ public class OverlayService extends Service {
         super.onConfigurationChanged(c);
         if (accMode) {
             readMetrics();
+            closeTap();
             hasRegion = false;
             stopAuto();
             clearArrows();
@@ -560,7 +565,12 @@ public class OverlayService extends Service {
                         : new float[]{a.x1, a.y1, a.x2, a.y2, 0, 0, 0, 0});
                 String mt = "\u200E" + from + "→" + to + (promo.isEmpty() ? "" : "=" + promo.toUpperCase()) + "\u200E";
                 sb.append(i == 0 ? "الأفضل: " : "  |  ثم: ").append(mt).append(" (").append(ev).append(")");
-                if (i == 0) bannerText = glyphAt(from) + "  العب  " + mt + "   " + ev;
+                if (i == 0) {
+                    bannerText = glyphAt(from) + "  العب  " + mt + "   " + ev;
+                    bestFrom = from;
+                    bestTo = to;
+                    bestPromo = promo;
+                }
             }
             arrows.set(list);
             arrows.setVisibility(View.VISIBLE);
@@ -573,7 +583,40 @@ public class OverlayService extends Service {
         }
     }
 
+    private Bitmap vGhost(String sq, int color) {
+        try {
+            char ch = vb.b[sq.charAt(1) - '1'][sq.charAt(0) - 'a'];
+            String g;
+            switch (Character.toLowerCase(ch)) {
+                case 'p': g = "\u265F"; break;
+                case 'n': g = "\u265E"; break;
+                case 'b': g = "\u265D"; break;
+                case 'r': g = "\u265C"; break;
+                case 'q': g = "\u265B"; break;
+                default: g = "\u265A";
+            }
+            int n = Math.max(32, (int) lastGrid[2]);
+            Bitmap bm = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(bm);
+            android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            p.setTextSize(n * 0.86f);
+            p.setTextAlign(android.graphics.Paint.Align.CENTER);
+            float y = n / 2f - (p.descent() + p.ascent()) / 2f;
+            p.setStyle(android.graphics.Paint.Style.FILL);
+            p.setColor((color & 0x00FFFFFF) | (60 << 24));
+            c.drawText(g, n / 2f, y, p);
+            p.setStyle(android.graphics.Paint.Style.STROKE);
+            p.setStrokeWidth(n * 0.05f);
+            p.setColor(color);
+            c.drawText(g, n / 2f, y, p);
+            return bm;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private Bitmap makeGhost(String sq, int color) {
+        if (vmode) return vGhost(sq, color);
         try {
             if (lastPx == null || lastGrid[2] <= 0) return null;
             int file = sq.charAt(0) - 'a', rank = sq.charAt(1) - '1';
@@ -628,6 +671,7 @@ public class OverlayService extends Service {
 
     private void startSelect() {
         stopAuto();
+        closeTap();
         hideMenu();
         hideBanner();
         bubble.setVisibility(View.INVISIBLE);
@@ -667,6 +711,122 @@ public class OverlayService extends Service {
             return false;
         }
         return true;
+    }
+
+    // ------------------------------------------------------------------ virtual board (no screen reading at all)
+
+    private void closeTap() {
+        if (tapView != null) {
+            try {
+                wm.removeView(tapView);
+            } catch (Exception ignored) {
+            }
+            tapView = null;
+        }
+    }
+
+    private void openTap() {
+        if (!hasRegion) return;
+        closeTap();
+        String h = vb.white ? "أدخل نقلة الأبيض: اضغط المنطلق ثم الوصول" : "أدخل نقلة الأسود: اضغط المنطلق ثم الوصول";
+        tapView = new TapView(this, whiteBottom, h, (f, t) -> {
+            String err = vb.move(f, t, null);
+            if (err != null) {
+                Toast.makeText(this, err, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            closeTap();
+            vNext();
+        });
+        wm.addView(tapView, overlayLp(rs, rs, rl, rt, true));
+        try { // keep the bubble above the grid
+            wm.removeView(bubble);
+            wm.addView(bubble, bubbleLp);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void vStart() {
+        if (!hasRegion) {
+            setStatus("حدّد الرقعة أولاً");
+            showMenu();
+            return;
+        }
+        stopAuto();
+        vmode = true;
+        vb.reset();
+        hideMenu();
+        vNext();
+    }
+
+    /** The virtual position changed: wipe the old arrows and either analyse (my turn) or wait for the opponent's move. */
+    private void vNext() {
+        vmode = true;
+        stopAuto();
+        bestFrom = null;
+        clearArrows();
+        hideBanner();
+        lastGrid = new float[]{0, 0, rs / 8f};
+        prevBoard = new char[8][8];
+        for (int r = 0; r < 8; r++) prevBoard[r] = vb.b[r].clone();
+        if (vb.white == whiteBottom) vAnalyze();
+        else {
+            showBanner("⏳ أدخل نقلة الخصم على الشبكة");
+            setStatus("أدخل نقلة الخصم: اضغط مربع الانطلاق ثم الوصول");
+            openTap();
+        }
+    }
+
+    private void vAnalyze() {
+        closeTap();
+        inFlight = true;
+        final int id = ++cycleId;
+        curFen = vb.fen();
+        showBanner("… يحلّل");
+        requestEngine(curFen);
+        main.postDelayed(() -> {
+            if (inFlight && id == cycleId) endCycle("انتهت مهلة المحرك، حاول مرة ثانية");
+        }, 25000);
+    }
+
+    private void vEnterMove() {
+        if (!hasRegion) {
+            setStatus("حدّد الرقعة أولاً");
+            return;
+        }
+        vmode = true;
+        stopAuto();
+        hideMenu();
+        if (tapView != null) {
+            closeTap();
+            return;
+        }
+        lastGrid = new float[]{0, 0, rs / 8f};
+        openTap();
+    }
+
+    private void vApplyBest() {
+        if (bestFrom == null) {
+            setStatus("ما فيه نقلة مقترحة الآن");
+            return;
+        }
+        Character pr = bestPromo == null || bestPromo.isEmpty() ? null : bestPromo.charAt(0);
+        String err = vb.move(bestFrom, bestTo, pr);
+        if (err != null) {
+            setStatus(err);
+            return;
+        }
+        hideMenu();
+        vNext();
+    }
+
+    private void vUndo() {
+        if (!vb.undo()) {
+            setStatus("ما فيه شي للتراجع");
+            return;
+        }
+        hideMenu();
+        vNext();
     }
 
     private void clearArrows() {
@@ -719,6 +879,8 @@ public class OverlayService extends Service {
      */
     private void beginCycle(final Boolean forced) {
         if (inFlight) return;
+        vmode = false;
+        closeTap();
         inFlight = true;
         final int id = ++cycleId;
         lastFullAt = SystemClock.uptimeMillis();
@@ -1027,6 +1189,28 @@ public class OverlayService extends Service {
         col.addView(row, lpRow(0));
 
         col.addView(button("▣  تحديد الرقعة", false, v -> startSelect()), lpRow(0));
+
+        TextView vt = new TextView(this);
+        vt.setText("رقعة افتراضية (بدون تصوير)");
+        vt.setTextColor(GREEN);
+        vt.setTextSize(13);
+        vt.setTypeface(Typeface.DEFAULT_BOLD);
+        vt.setPadding(0, dp(8), 0, dp(2));
+        col.addView(vt);
+        col.addView(button("♞  ابدأ لعبة جديدة", true, v -> vStart()), lpRow(0));
+        LinearLayout vrow = new LinearLayout(this);
+        vrow.setOrientation(LinearLayout.HORIZONTAL);
+        vrow.addView(button("✎ أدخل نقلة", false, v -> vEnterMove()), lpRow(1));
+        vrow.addView(button("✔ طبّق الأفضل", false, v -> vApplyBest()), lpRow(1));
+        col.addView(vrow, lpRow(0));
+        col.addView(button("↩ تراجع", false, v -> vUndo()), lpRow(0));
+        TextView ct = new TextView(this);
+        ct.setText("قراءة الشاشة (تصوير)");
+        ct.setTextColor(GREEN);
+        ct.setTextSize(13);
+        ct.setTypeface(Typeface.DEFAULT_BOLD);
+        ct.setPadding(0, dp(8), 0, dp(2));
+        col.addView(ct);
         col.addView(button("◉  معايرة (الرقعة على وضع البداية)", false, v -> calibrateNow()), lpRow(0));
 
         btnDir = button("", false, v -> {
@@ -1154,7 +1338,7 @@ public class OverlayService extends Service {
         auto = false;
         if (bg != null) bg.removeCallbacksAndMessages(null);
         hideMenu();
-        for (View v : new View[]{bubble, arrows, selectView, engine, bannerAdded ? banner : null}) {
+        for (View v : new View[]{bubble, arrows, selectView, tapView, engine, bannerAdded ? banner : null}) {
             if (v != null) {
                 try {
                     wm.removeView(v);

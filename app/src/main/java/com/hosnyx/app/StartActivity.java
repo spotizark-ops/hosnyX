@@ -85,13 +85,19 @@ public class StartActivity extends Activity {
     }
 
     private void chooseMethod() {
-        if (Build.VERSION.SDK_INT < 30) {
-            askProjection();
-            return;
-        }
-        msg.setText("اختر طريقة قراءة الشاشة");
-        btn("الطريقة الخفيفة (لقطة عند الحاجة فقط — الأفضل لو الجهاز يعلق)", v -> startAcc());
+        msg.setText("اختر الطريقة");
+        btn("بدون تصوير نهائياً (رقعة افتراضية — أنت تدخل النقلات)", v -> startVirtual());
+        if (Build.VERSION.SDK_INT >= 30) btn("لقطة عند الحاجة (خدمة إمكانية الوصول)", v -> startAcc());
         btn("مشاركة الشاشة (الطريقة القديمة)", v -> askProjection());
+    }
+
+    private void startVirtual() {
+        stopService(new Intent(this, OverlayService.class));
+        Intent s = new Intent(this, OverlayService.class).putExtra("acc", true);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(s);
+        else startService(s);
+        Toast.makeText(this, "الفقاعة شغّالة ♞ حدّد الرقعة ثم «ابدأ لعبة جديدة»", Toast.LENGTH_LONG).show();
+        finish();
     }
 
     private void startAcc() {
