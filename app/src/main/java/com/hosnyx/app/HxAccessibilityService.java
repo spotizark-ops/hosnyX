@@ -18,6 +18,8 @@ import java.util.concurrent.TimeUnit;
 /** Gives the overlay a single on-demand screenshot (Android 11+), without any screen-recording session. */
 public class HxAccessibilityService extends AccessibilityService {
     static volatile HxAccessibilityService instance;
+    /** Called (on the main thread) when another app's screen content changes. */
+    static volatile Runnable listener;
 
     @Override
     protected void onServiceConnected() {
@@ -27,6 +29,9 @@ public class HxAccessibilityService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent e) {
+        Runnable l = listener;
+        CharSequence pk = e.getPackageName();
+        if (l != null && pk != null && !getPackageName().contentEquals(pk)) l.run();
     }
 
     @Override

@@ -902,6 +902,7 @@ public class OverlayService extends Service {
         }
         if (!d.key.equals(candKey)) { // the same picture twice in a row, so a half-updated screen is never used
             candKey = d.key;
+            if (!d.key.equals(acceptedKey)) scheduleTick(120);
             return;
         }
         if (d.key.equals(acceptedKey)) return;
@@ -930,9 +931,26 @@ public class OverlayService extends Service {
         setStatus(whiteBottom ? "أنت الأبيض (تحت). الدور على " + (wtm ? "الأبيض" : "الأسود") : "أنت الأسود (تحت). الدور على " + (wtm ? "الأبيض" : "الأسود"));
     }
 
+    private volatile boolean tickPending;
+    private volatile long nextDue;
+
+    /** Runs the next read after delay ms, unless one is already due sooner. */
+    private void scheduleTick(long delay) {
+        if (!follow) return;
+        long due = SystemClock.uptimeMillis() + delay;
+        synchronized (this) {
+            if (tickPending && nextDue <= due) return;
+            bg.removeCallbacks(followRun);
+            tickPending = true;
+            nextDue = due;
+            bg.postDelayed(followRun, delay);
+        }
+    }
+
     private final Runnable followRun = new Runnable() {
         @Override
         public void run() {
+            tickPending = false;
             if (!follow) return;
             try {
                 HxAccessibilityService svc = HxAccessibilityService.instance;
@@ -951,7 +969,7 @@ public class OverlayService extends Service {
                 }
             } catch (Throwable ignored) {
             }
-            if (follow) bg.postDelayed(this, 700);
+            scheduleTick(400);
         }
     };
 
@@ -992,15 +1010,18 @@ public class OverlayService extends Service {
         acceptedBoard = null;
         curWhiteToMove = true;
         setStatus("يقرأ الرقعة…");
+        level = 0; // fastest analysis while following
+        HxAccessibilityService.listener = () -> scheduleTick(100); // react the moment the other app's screen changes
         bubble.setBackgroundResource(R.drawable.bubble_bg_auto);
         updateStartText();
         hideMenu();
         bg.removeCallbacks(followRun);
-        bg.post(followRun);
+        scheduleTick(0);
     }
 
     private void stopFollow() {
         follow = false;
+        HxAccessibilityService.listener = null;
         bg.removeCallbacks(followRun);
         closeTap();
         clearArrows();
@@ -1655,6 +1676,7 @@ public class OverlayService extends Service {
         super.onDestroy();
         auto = false;
         follow = false;
+        HxAccessibilityService.listener = null;
         if (bg != null) bg.removeCallbacksAndMessages(null);
         hideMenu();
         for (View v : new View[]{bubble, arrows, selectView, tapView, reportView, engine, bannerAdded ? banner : null}) {
