@@ -84,6 +84,8 @@ public class OverlayService extends Service {
     private VirtualDisplay vdisplay;
     private int sw, sh, dpi;
     private Image held;
+    private boolean accMode;
+    private Bitmap shotBmp;
     private final Object lock = new Object();
 
     // views
@@ -142,12 +144,25 @@ public class OverlayService extends Service {
     @SuppressWarnings("deprecation")
     @Override
     public int onStartCommand(Intent i, int flags, int startId) {
-        startForegroundCompat();
+        startForegroundCompat(accMode || (i != null && i.getBooleanExtra("acc", false)));
         if (i != null && "stop".equals(i.getAction())) {
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (projection == null && i != null && i.hasExtra("code")) {
+        if (i != null && i.getBooleanExtra("acc", false) && !accMode && projection == null) {
+            accMode = true;
+            readMetrics();
+            reader.load(prefs.getString("tmpl", ""));
+            whiteBottom = prefs.getBoolean("wb", true);
+            level = Math.max(0, Math.min(prefs.getInt("lvl", 0), LEVEL_MS.length - 1));
+            loadRegion();
+            setupEngine();
+            arrows = new ArrowView(this);
+            wm.addView(arrows, overlayLp(sw, sh, 0, 0, false));
+            showBubble();
+        } else if (accMode) {
+            // already running
+        } else if (projection == null && i != null && i.hasExtra("code")) {
             MediaProjectionManager m = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
             Intent data = Build.VERSION.SDK_INT >= 33 ? i.getParcelableExtra("data", Intent.class) : (Intent) i.getParcelableExtra("data");
             try {
@@ -182,7 +197,7 @@ public class OverlayService extends Service {
         return START_NOT_STICKY;
     }
 
-    private void startForegroundCompat() {
+    private void startForegroundCompat(boolean acc) {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(new NotificationChannel(CH, "hosnyX", NotificationManager.IMPORTANCE_LOW));
@@ -193,7 +208,9 @@ public class OverlayService extends Service {
         Notification.Builder nb = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CH) : new Notification.Builder(this);
         nb.setSmallIcon(R.drawable.ic_knight).setContentTitle("hosnyX شغّال").setContentText("اضغط لإيقاف الفقاعة").setContentIntent(pi);
         Notification n = nb.build();
-        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+        if (acc && Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        else if (acc) startForeground(1, n);
+        else if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
         else startForeground(1, n);
     }
 
@@ -238,6 +255,16 @@ public class OverlayService extends Service {
 
     /** Resumes the capture and waits for one fresh picture of the screen. False if none came in time. */
     private boolean captureOn(int waitMs) {
+        if (accMode) {
+            HxAccessibilityService svc = HxAccessibilityService.instance;
+            if (svc == null) return false;
+            Bitmap b = svc.shot(Math.max(waitMs, 1200));
+            synchronized (lock) {
+                if (shotBmp != null) shotBmp.recycle();
+                shotBmp = b;
+            }
+            return b != null;
+        }
         CountDownLatch l = new CountDownLatch(1);
         frameLatch = l;
         synchronized (lock) {
@@ -260,6 +287,7 @@ public class OverlayService extends Service {
 
     /** Pauses the capture again so the phone is not working for nothing. */
     private void captureOff() {
+        if (accMode || vdisplay == null) return;
         try {
             vdisplay.setSurface(null);
         } catch (Exception ignored) {
@@ -269,6 +297,15 @@ public class OverlayService extends Service {
     @Override
     public void onConfigurationChanged(Configuration c) {
         super.onConfigurationChanged(c);
+        if (accMode) {
+            readMetrics();
+            hasRegion = false;
+            stopAuto();
+            clearArrows();
+            if (arrows != null) wm.updateViewLayout(arrows, overlayLp(sw, sh, 0, 0, false));
+            setStatus("تغيّر اتجاه الشاشة: حدّد الرقعة من جديد");
+            return;
+        }
         if (projection == null || vdisplay == null) return;
         int ow = sw, oh = sh;
         readMetrics();
@@ -302,6 +339,17 @@ public class OverlayService extends Service {
     /** Copies the chosen square of the screen into pixels (ARGB). The last slot carries the side length. */
     private int[] grabRegion() {
         synchronized (lock) {
+            if (accMode) {
+                if (shotBmp == null) return null;
+                int[] g = regionIn(shotBmp.getWidth(), shotBmp.getHeight());
+                int x0 = g[0], y0 = g[1], s = g[2];
+                if (s < 64) return null;
+                int[] out = new int[s * s + 1];
+                shotBmp.getPixels(out, 0, s, x0, y0, s, s);
+                for (int k = 0; k < s * s; k++) out[k] |= 0xFF000000;
+                out[s * s] = s;
+                return out;
+            }
             if (held == null) return null;
             Image.Plane pl = held.getPlanes()[0];
             ByteBuffer buf = pl.getBuffer();
@@ -339,6 +387,14 @@ public class OverlayService extends Service {
 
     private int[] grabSig() {
         synchronized (lock) {
+            if (accMode) {
+                if (shotBmp == null) return null;
+                final Bitmap bm = shotBmp;
+                int[] g = regionIn(bm.getWidth(), bm.getHeight());
+                final int x0 = g[0], y0 = g[1], s = g[2];
+                if (s < 64) return null;
+                return computeSig((x, y) -> bm.getPixel(x0 + x, y0 + y), s, lastGrid);
+            }
             if (held == null) return null;
             Image.Plane pl = held.getPlanes()[0];
             final ByteBuffer buf = pl.getBuffer();
@@ -1118,6 +1174,8 @@ public class OverlayService extends Service {
         synchronized (lock) {
             if (held != null) held.close();
             held = null;
+            if (shotBmp != null) shotBmp.recycle();
+            shotBmp = null;
         }
         if (bgThread != null) bgThread.quitSafely();
         if (imgThread != null) imgThread.quitSafely();

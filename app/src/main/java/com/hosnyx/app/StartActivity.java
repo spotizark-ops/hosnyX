@@ -13,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -21,11 +22,13 @@ import android.widget.Toast;
 public class StartActivity extends Activity {
     private static final int RC_OVERLAY = 1, RC_PROJ = 2;
     private TextView msg;
+    private LinearLayout root;
+    private boolean waitingAcc;
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        LinearLayout root = new LinearLayout(this);
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
         root.setBackgroundColor(Color.BLACK);
@@ -58,12 +61,61 @@ public class StartActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 7);
             return;
         }
-        askProjection();
+        chooseMethod();
     }
 
     @Override
     public void onRequestPermissionsResult(int rc, String[] p, int[] r) {
-        askProjection(); // the notification is optional, continue either way
+        chooseMethod(); // the notification is optional, continue either way
+    }
+
+    private boolean accEnabled() {
+        if (HxAccessibilityService.instance != null) return true;
+        String v = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        return v != null && v.contains(getPackageName() + "/" + HxAccessibilityService.class.getName());
+    }
+
+    private Button btn(String t, android.view.View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(t);
+        b.setAllCaps(false);
+        b.setOnClickListener(l);
+        root.addView(b);
+        return b;
+    }
+
+    private void chooseMethod() {
+        if (Build.VERSION.SDK_INT < 30) {
+            askProjection();
+            return;
+        }
+        msg.setText("اختر طريقة قراءة الشاشة");
+        btn("الطريقة الخفيفة (لقطة عند الحاجة فقط — الأفضل لو الجهاز يعلق)", v -> startAcc());
+        btn("مشاركة الشاشة (الطريقة القديمة)", v -> askProjection());
+    }
+
+    private void startAcc() {
+        if (!accEnabled()) {
+            waitingAcc = true;
+            msg.setText("فعّل خدمة «hosnyX» من إمكانية الوصول ثم ارجع");
+            Toast.makeText(this, "ابحث عن hosnyX وفعّلها", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            return;
+        }
+        stopService(new Intent(this, OverlayService.class));
+        Intent s = new Intent(this, OverlayService.class).putExtra("acc", true);
+        startForegroundService(s);
+        Toast.makeText(this, "الفقاعة شغّالة ♞ افتح تطبيق الشطرنج واضغطها", Toast.LENGTH_LONG).show();
+        finish();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (waitingAcc && accEnabled()) {
+            waitingAcc = false;
+            startAcc();
+        }
     }
 
     private void askProjection() {
