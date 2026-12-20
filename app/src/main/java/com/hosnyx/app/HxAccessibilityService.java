@@ -95,6 +95,7 @@ public class HxAccessibilityService extends AccessibilityService {
     static final class Snap {
         String pkg;
         ArrayList<String> texts = new ArrayList<>();
+        ArrayList<int[]> bounds = new ArrayList<>(); // parallel to texts: left, top, right, bottom on screen
     }
 
     /** Texts of the app in front, in screen order. Null if no window could be read. Call off the main thread. */
@@ -103,7 +104,7 @@ public class HxAccessibilityService extends AccessibilityService {
         if (root == null) return null;
         Snap sn = new Snap();
         sn.pkg = String.valueOf(root.getPackageName());
-        walk(root, sn.texts, new int[3], 0);
+        walk(root, sn.texts, sn.bounds, new int[3], 0);
         root.recycle();
         return sn;
     }
@@ -115,7 +116,7 @@ public class HxAccessibilityService extends AccessibilityService {
         String pkg = String.valueOf(root.getPackageName());
         ArrayList<String> texts = new ArrayList<>();
         int[] c = new int[3]; // nodes, with text, with description
-        walk(root, texts, c, 0);
+        walk(root, texts, null, c, 0);
         LinkedHashSet<String> uniq = new LinkedHashSet<>(texts);
         int san = 0;
         LinkedHashSet<String> sample = new LinkedHashSet<>();
@@ -147,22 +148,30 @@ public class HxAccessibilityService extends AccessibilityService {
         return sb.toString();
     }
 
-    private void walk(AccessibilityNodeInfo n, ArrayList<String> out, int[] c, int depth) {
+    private void walk(AccessibilityNodeInfo n, ArrayList<String> out, ArrayList<int[]> bnd, int[] c, int depth) {
         if (n == null || depth > 40 || c[0] > 1500) return;
         c[0]++;
         CharSequence t = n.getText(), d = n.getContentDescription();
+        int[] bb = null;
+        if (bnd != null) {
+            android.graphics.Rect r = new android.graphics.Rect();
+            n.getBoundsInScreen(r);
+            bb = new int[]{r.left, r.top, r.right, r.bottom};
+        }
         if (t != null && t.toString().trim().length() > 0) {
             c[1]++;
             out.add(t.toString().trim());
+            if (bnd != null) bnd.add(bb);
         }
         if (d != null && d.toString().trim().length() > 0) {
             c[2]++;
             out.add(d.toString().trim());
+            if (bnd != null) bnd.add(bb);
         }
         for (int i = 0; i < n.getChildCount(); i++) {
             AccessibilityNodeInfo ch = n.getChild(i);
             if (ch != null) {
-                walk(ch, out, c, depth + 1);
+                walk(ch, out, bnd, c, depth + 1);
                 ch.recycle();
             }
         }

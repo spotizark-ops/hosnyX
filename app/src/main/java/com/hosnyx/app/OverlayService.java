@@ -93,6 +93,9 @@ public class OverlayService extends Service {
     private volatile boolean follow;
     private String lastFollowFen;
     private TextView btnStart, btnWho;
+    private String candKey, acceptedKey;
+    private char[][] acceptedBoard;
+    private boolean curWhiteToMove = true;
     private String bestFrom, bestTo, bestPromo;
     private Bitmap shotBmp;
     private final Object lock = new Object();
@@ -768,6 +771,165 @@ public class OverlayService extends Service {
         return best;
     }
 
+    // ---- reading the board itself: the app exposes every square as text ("الأبيض بيدق على e4" / "e5، فارغ")
+
+    private static final Pattern SQ = Pattern.compile("(?<![A-Za-z0-9])([a-h])\\s?([1-8])(?![A-Za-z0-9])");
+    private static final Pattern PC = Pattern.compile(
+            "(ال[أاإ]بيض|ال[أاإ]سود|white|black)\\s*(بيدق|حصان|فيل|قلعة|رخ|طابية|وزير|ملكة|ملك|pawn|knight|bishop|rook|queen|king)",
+            Pattern.CASE_INSENSITIVE);
+    private static final String START_PLACEMENT = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
+
+    private static final class Bd {
+        char[][] b = new char[8][8]; // [rank][file], 0 = empty
+        int found, white, black;
+        boolean ok;
+        String why = "", key = "";
+        int[] rect; // left, top, side
+        Boolean whiteBottom;
+    }
+
+    private static char pieceChar(String w) {
+        w = w.toLowerCase(java.util.Locale.ROOT);
+        switch (w) {
+            case "بيدق": case "pawn": return 'p';
+            case "حصان": case "knight": return 'n';
+            case "فيل": case "bishop": return 'b';
+            case "قلعة": case "رخ": case "طابية": case "rook": return 'r';
+            case "وزير": case "ملكة": case "queen": return 'q';
+            default: return 'k';
+        }
+    }
+
+    private static Bd parseBoard(HxAccessibilityService.Snap sn) {
+        Bd d = new Bd();
+        boolean[][] seen = new boolean[8][8];
+        int[][][] rc = new int[8][8][];
+        for (int i = 0; i < sn.texts.size(); i++) {
+            String t = sn.texts.get(i);
+            Matcher ms = SQ.matcher(t);
+            if (!ms.find()) continue;
+            int f = ms.group(1).charAt(0) - 'a', r = ms.group(2).charAt(0) - '1';
+            Matcher mp = PC.matcher(t);
+            char ch = 0;
+            if (mp.find()) {
+                String c = mp.group(1).toLowerCase(java.util.Locale.ROOT);
+                boolean w = c.contains("بيض") || c.equals("white");
+                ch = pieceChar(mp.group(2));
+                if (w) ch = Character.toUpperCase(ch);
+            } else if (!(t.contains("فارغ") || t.toLowerCase(java.util.Locale.ROOT).contains("empty"))) continue;
+            seen[r][f] = true;
+            d.b[r][f] = ch;
+            int[] bb = i < sn.bounds.size() ? sn.bounds.get(i) : null;
+            if (bb != null && bb[2] - bb[0] > 8 && bb[3] - bb[1] > 8) rc[r][f] = bb;
+        }
+        int pawnsW = 0, pawnsB = 0, kw = 0, kb = 0;
+        for (int r = 0; r < 8; r++)
+            for (int f = 0; f < 8; f++) {
+                if (seen[r][f]) d.found++;
+                char c = d.b[r][f];
+                if (c == 0) continue;
+                if (Character.isUpperCase(c)) d.white++;
+                else d.black++;
+                if (c == 'P') pawnsW++;
+                if (c == 'p') pawnsB++;
+                if (c == 'K') kw++;
+                if (c == 'k') kb++;
+                if ((c == 'P' || c == 'p') && (r == 0 || r == 7)) d.why = "بيدق في صف غير ممكن";
+            }
+        if (d.found < 64) d.why = "قرأت " + d.found + " من 64 مربعاً";
+        else if (kw != 1 || kb != 1) d.why = "الملوك غير صحيحة (" + kw + "/" + kb + ")";
+        else if (pawnsW > 8 || pawnsB > 8 || d.white > 16 || d.black > 16) d.why = "عدد القطع غير منطقي";
+        d.ok = d.why.isEmpty();
+        // where the board is on the screen, and which side is at the bottom
+        int l = Integer.MAX_VALUE, tp = Integer.MAX_VALUE, rt2 = 0, bt = 0, n = 0;
+        for (int r = 0; r < 8; r++)
+            for (int f = 0; f < 8; f++)
+                if (rc[r][f] != null) {
+                    n++;
+                    l = Math.min(l, rc[r][f][0]);
+                    tp = Math.min(tp, rc[r][f][1]);
+                    rt2 = Math.max(rt2, rc[r][f][2]);
+                    bt = Math.max(bt, rc[r][f][3]);
+                }
+        if (n == 64) {
+            int w = rt2 - l, h = bt - tp;
+            if (w > 200 && h > 200 && Math.abs(w - h) < 0.06f * Math.max(w, h)) {
+                d.rect = new int[]{l, tp, (w + h) / 2};
+                d.whiteBottom = (rc[0][0][1] + rc[0][0][3]) > (rc[7][0][1] + rc[7][0][3]);
+            }
+        }
+        StringBuilder k = new StringBuilder();
+        for (int r = 0; r < 8; r++)
+            for (int f = 0; f < 8; f++) k.append(d.b[r][f] == 0 ? '.' : d.b[r][f]);
+        if (d.rect != null) k.append('|').append(d.rect[0]).append(',').append(d.rect[1]).append(',').append(d.rect[2]).append(d.whiteBottom);
+        d.key = k.toString();
+        return d;
+    }
+
+    private static String placementOf(char[][] b) {
+        StringBuilder sb = new StringBuilder();
+        for (int r = 7; r >= 0; r--) {
+            int e = 0;
+            for (int f = 0; f < 8; f++) {
+                if (b[r][f] == 0) e++;
+                else {
+                    if (e > 0) sb.append(e);
+                    e = 0;
+                    sb.append(b[r][f]);
+                }
+            }
+            if (e > 0) sb.append(e);
+            if (r > 0) sb.append('/');
+        }
+        return sb.toString();
+    }
+
+    private static String fenOf(char[][] b, boolean whiteToMove) {
+        StringBuilder cs = new StringBuilder();
+        if (b[0][4] == 'K' && b[0][7] == 'R') cs.append('K');
+        if (b[0][4] == 'K' && b[0][0] == 'R') cs.append('Q');
+        if (b[7][4] == 'k' && b[7][7] == 'r') cs.append('k');
+        if (b[7][4] == 'k' && b[7][0] == 'r') cs.append('q');
+        if (cs.length() == 0) cs.append('-');
+        return placementOf(b) + (whiteToMove ? " w " : " b ") + cs + " - 0 1";
+    }
+
+    private void onFollowBoard(Bd d) {
+        if (!follow) return;
+        if (!d.ok) {
+            if (acceptedKey == null) setStatus("قراءة الرقعة: " + d.why);
+            return;
+        }
+        if (!d.key.equals(candKey)) { // the same picture twice in a row, so a half-updated screen is never used
+            candKey = d.key;
+            return;
+        }
+        if (d.key.equals(acceptedKey)) return;
+        if (d.rect != null) {
+            rl = d.rect[0];
+            rt = d.rect[1];
+            rs = d.rect[2];
+            hasRegion = true;
+            whiteBottom = d.whiteBottom;
+        } else if (!hasRegion) {
+            setStatus("قرأت القطع لكن ما عرفت مكان الرقعة. اضغط «▣ الرقعة» وحدّدها");
+            return;
+        }
+        boolean wtm;
+        if (acceptedBoard == null) wtm = placementOf(d.b).equals(START_PLACEMENT) || whiteBottom;
+        else {
+            Boolean mw = moverIsWhite(acceptedBoard, d.b);
+            wtm = mw == null ? curWhiteToMove : !mw;
+        }
+        acceptedKey = d.key;
+        acceptedBoard = d.b;
+        curWhiteToMove = wtm;
+        vb.loadFen(fenOf(d.b, wtm));
+        lastFollowFen = vb.fen();
+        vNext();
+        setStatus(whiteBottom ? "أنت الأبيض (تحت). الدور على " + (wtm ? "الأبيض" : "الأسود") : "أنت الأسود (تحت). الدور على " + (wtm ? "الأبيض" : "الأسود"));
+    }
+
     private final Runnable followRun = new Runnable() {
         @Override
         public void run() {
@@ -779,8 +941,12 @@ public class OverlayService extends Service {
                 } else {
                     HxAccessibilityService.Snap sn = svc.snap();
                     if (sn != null && !getPackageName().equals(sn.pkg)) {
-                        final Rp r = replay(sn.texts);
-                        main.post(() -> onFollowRead(r));
+                        final Bd bd = parseBoard(sn);
+                        if (bd.found > 0) main.post(() -> onFollowBoard(bd));
+                        else {
+                            final Rp r = replay(sn.texts);
+                            main.post(() -> onFollowRead(r));
+                        }
                     }
                 }
             } catch (Throwable ignored) {
@@ -818,13 +984,14 @@ public class OverlayService extends Service {
             startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             return;
         }
-        if (!hasRegion) {
-            setStatus("حدّد الرقعة أولاً");
-            return;
-        }
         follow = true;
         vmode = true;
         lastFollowFen = null;
+        candKey = null;
+        acceptedKey = null;
+        acceptedBoard = null;
+        curWhiteToMove = true;
+        setStatus("يقرأ الرقعة…");
         bubble.setBackgroundResource(R.drawable.bubble_bg_auto);
         updateStartText();
         hideMenu();
@@ -862,6 +1029,14 @@ public class OverlayService extends Service {
             String r;
             try {
                 r = svc.probe();
+                HxAccessibilityService.Snap sn = svc.snap();
+                if (sn != null) {
+                    Bd bd = parseBoard(sn);
+                    r = "الرقعة: " + bd.found + "/64 مربع | أبيض " + bd.white + " | أسود " + bd.black
+                            + (bd.ok ? " | صالحة" : " | " + bd.why)
+                            + (bd.rect != null ? " | مكانها " + bd.rect[0] + "," + bd.rect[1] + " حجم " + bd.rect[2] + (bd.whiteBottom ? " | الأبيض تحت" : " | الأسود تحت") : " | المكان غير معروف")
+                            + "\n\n" + r;
+                }
             } catch (Throwable t) {
                 r = "تعذّر الفحص: " + t;
             }
@@ -1315,7 +1490,7 @@ public class OverlayService extends Service {
         wm.addView(bubble, bubbleLp);
         buildMenu();
         buildBanner();
-        setStatus(hasRegion ? "اختر لونك ثم اضغط «ابدأ»" : "اضغط «الرقعة» وحدّد مكانها، ثم «ابدأ»");
+        setStatus("افتح لعبتك ثم اضغط «ابدأ». يعرف الرقعة ولونك وحده");
     }
 
     private TextView button(String t, boolean accent, View.OnClickListener l) {
@@ -1370,11 +1545,13 @@ public class OverlayService extends Service {
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.addView(button("▣ الرقعة", false, v -> startSelect()), lpRow(1));
+        row.addView(button("▣ رقعة يدوي", false, v -> startSelect()), lpRow(1));
         btnWho = button("", false, v -> {
             whiteBottom = !whiteBottom;
             saveRegion();
             lastFollowFen = null; // read again and draw for the new side
+            acceptedKey = null;
+            acceptedBoard = null;
             updateDirText();
         });
         updateDirText();
@@ -1433,7 +1610,7 @@ public class OverlayService extends Service {
     }
 
     private void updateDirText() {
-        if (btnWho != null) btnWho.setText(whiteBottom ? "أنا: أبيض ⚪" : "أنا: أسود ⚫");
+        if (btnWho != null) btnWho.setText(whiteBottom ? "تحت: أبيض ⚪" : "تحت: أسود ⚫");
     }
 
     private void updateLevelText() {
