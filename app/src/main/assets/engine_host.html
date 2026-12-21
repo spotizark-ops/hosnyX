@@ -1,9 +1,65 @@
 <!doctype html><meta charset="utf-8"><script src="engine.js"></script>
 <script>
+/* Human-like suggestions: the same recipe the hosnyX bot uses (Elo-based softmax + rare mistakes + the chosen
+   player's style and repertoire). Elo, depth and player come from the app's own settings (shared storage). */
+const ls = { get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } } };
+const CB = { K: 1, Q: 2, k: 4, q: 8 };
+const cache = {};
+function keyFromFen(f) { const p = f.split(' '); let c = 0; for (const ch of p[2] || '') c |= CB[ch] || 0; return p[0] + p[1] + c; }
+function board(fen) {
+  const rows = fen.split(' ')[0].split('/'), b = {};
+  for (let i = 0; i < 8; i++) { let f = 0; for (const ch of rows[i]) { if (/\d/.test(ch)) f += +ch; else { b['abcdefgh'[f] + (8 - i)] = ch; f++; } } }
+  return b;
+}
+function styleBonus(T, b, m) {
+  const pc = b[m.from]; if (!pc) return 0;
+  const t = pc.toLowerCase(), cl = x => Math.max(-1, Math.min(1, x));
+  let u = 0;
+  const cap = !!b[m.to] || (t === 'p' && m.from[0] !== m.to[0]);
+  if (cap) u += 18 * cl((T.cap - .16) / .16);
+  const castle = t === 'k' && Math.abs(m.from.charCodeAt(0) - m.to.charCodeAt(0)) === 2;
+  const base = { p: .30, n: .20, b: .14, r: .10, q: .09, k: .05 }[t];
+  if (base && T.sh && T.sh[t] !== undefined && !castle) u += 14 * cl((T.sh[t] - base) / base);
+  if (castle && m.to[0] === 'g') u += 30 * (T.ck - .5);
+  if (castle && m.to[0] === 'c') u += 30 * (T.cq - .5);
+  return u;
+}
+const pickW = (arr, w) => { let t = Math.random() * w.reduce((a, c) => a + c, 0), c = arr[arr.length - 1]; for (let i = 0; i < arr.length; i++) { t -= w[i]; if (t <= 0) { c = arr[i]; break; } } return c; };
 async function analyze(fen, ms, n) {
   try {
-    const r = await E.think(fen, ms, n, 18, null, null, {});
-    Android.onResult(JSON.stringify({ fen: fen, moves: r || [] }));
+    if (cache[fen]) { Android.onResult(cache[fen]); return; }
+    const elo = Math.max(600, Math.min(2800, +ls.get('hx_elo', 1500) || 1500));
+    const D = Math.max(1, Math.min(12, +ls.get('hx_dp', 6) || 6));
+    const tau = Math.max(14, Math.min(160, 30 + (2000 - elo) * 0.12));
+    const pb = Math.max(0, Math.min(.22, (1900 - elo) / 6000));
+    const r = await E.think(fen, ms, 8, D, null, null, {});
+    if (!r || !r.length) { Android.onResult(JSON.stringify({ fen: fen, moves: [] })); return; }
+    let P = null, user = '';
+    try { const u = ls.get('hx_last', ''); if (u) { P = JSON.parse(ls.get('hx_p_' + u.toLowerCase(), 'null')); if (P) user = u; } } catch (e) { P = null; }
+    const T = P && P.traits, bk = (P && P.tree && P.tree[keyFromFen(fen)]) || null, b = board(fen);
+    const uci = x => x.from + x.to + (x.promo || '');
+    const best = r[0].s;
+    const C = r.map(x => ({ x, u: x.s + (T ? styleBonus(T, b, x) : 0) + (bk && bk[uci(x)] ? Math.min(40, 15 * Math.log(1 + bk[uci(x)])) : 0) }));
+    let pick = C[0];
+    if (Math.abs(best) < 29900 && C.length > 1) {
+      const bookC = bk ? C.filter(o => bk[uci(o.x)] && o.x.s >= best - 60) : [];
+      const tot = bk ? Object.values(bk).reduce((a, v) => a + v, 0) : 0;
+      if (bookC.length && Math.random() < Math.min(.97, .55 + .08 * tot)) {
+        pick = pickW(bookC, bookC.map(o => Math.pow(bk[uci(o.x)], 1.3)));
+      } else {
+        const mist = C.slice(2).filter(o => o.x.s >= best - 380);
+        if (mist.length && Math.random() < pb) pick = mist[Math.floor(Math.random() * mist.length)];
+        else {
+          const pool = C.filter(o => o.x.s >= best - 220), mu = Math.max(...pool.map(o => o.u));
+          pick = pickW(pool, pool.map(o => Math.exp((o.u - mu) / tau)));
+        }
+      }
+    }
+    const rest = C.filter(o => o !== pick && o.x.s >= best - 250).sort((a, c) => c.u - a.u).slice(0, Math.max(0, n - 1));
+    const out = [pick].concat(rest).map(o => ({ from: o.x.from, to: o.x.to, promo: o.x.promo, s: o.x.s }));
+    const res = JSON.stringify({ fen: fen, moves: out, info: 'Elo ' + elo + (user ? ' · ' + user : '') });
+    cache[fen] = res;
+    Android.onResult(res);
   } catch (e) { Android.onError(String(e)); }
 }
 </script>

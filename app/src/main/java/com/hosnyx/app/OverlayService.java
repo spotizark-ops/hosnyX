@@ -580,6 +580,8 @@ public class OverlayService extends Service {
                     bestPromo = promo;
                 }
             }
+            String inf = o.optString("info", "");
+            if (!inf.isEmpty()) sb.append("   [").append(inf).append("]");
             arrows.set(list);
             arrows.setVisibility(View.VISIBLE);
             arrowsShown = true;
